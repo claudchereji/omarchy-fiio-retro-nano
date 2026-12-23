@@ -121,6 +121,11 @@ Item {
     // Hold the poll while a command owns the device; two processes writing
     // the same hidraw node can interleave frames.
     if (statusProc.running || actionProc.running || jobProc.running) return
+    if (root.panelOpen) {
+      // The open panel shows bands and preamp, so poll the full read.
+      root.loadBands()
+      return
+    }
     statusProc.command = [root.cli, "status"]
     statusProc.running = true
   }
@@ -196,6 +201,8 @@ Item {
           var d = JSON.parse(String(text || "{}"))
           root.eqBands = d.bands || []
           if (d.preamp !== undefined) root.eqPreamp = d.preamp
+          // The bands read also proves the device is present and names the slot.
+          if (d.preset !== undefined) root.patch({ connected: true, hidraw: root.hidraw || (root.status.hidraw || ""), preset: d.preset, error: "" })
         } catch (e) {
           root.eqBands = []
         }
@@ -237,26 +244,6 @@ Item {
     }
   }
 
-  IpcHandler {
-    target: "io.github.claudchereji.retro-nano"
-
-    function open(): void { if (root.shell) root.shell.summon("io.github.claudchereji.retro-nano") }
-    function close(): void { if (root.shell) root.shell.hide("io.github.claudchereji.retro-nano") }
-    function toggle(): void { if (root.shell) root.shell.toggle("io.github.claudchereji.retro-nano") }
-    function settings(): void {
-      root.requestedView = "settings"
-      if (root.shell) root.shell.summon("io.github.claudchereji.retro-nano")
-    }
-    function editEq(): void {
-      root.requestedView = "eq"
-      if (root.shell) root.shell.summon("io.github.claudchereji.retro-nano")
-    }
-    function refresh(): void { root.refresh() }
-    function set(key: string, value: string): void {
-      if (!(key in root.settings)) return
-      var current = root.settings[key]
-      root.save(key, typeof current === "boolean" ? value === "true"
-        : typeof current === "number" ? parseInt(value) : value)
-    }
-  }
+  // IPC for this plugin lives in Panel.qml (it owns the target), so view
+  // requests always reach the live panel instance.
 }

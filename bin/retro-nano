@@ -64,7 +64,9 @@ class Permission(Error):
 
 
 def hidraws():
-    """(path, usage_page) for every RETRO NANO hidraw node, vendor page first."""
+    """Paths of the RETRO NANO's EQ control hidraw node: the vendor-defined
+    HID interface (usage page 0xFF00) only. The device's other HID interface
+    (consumer control) answers nothing and is deliberately left alone."""
     out = []
     for sysfs in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         uevent = os.path.join(sysfs, "device", "uevent")
@@ -84,11 +86,11 @@ def hidraws():
         if desc and desc[0] == 0x05:                      # one-byte usage page
             page = desc[1]
         elif desc and desc[0] == 0x06 and len(desc) > 2:  # two-byte usage page
-            page = (desc[2] << 8) | desc[1]  # two-byte usage page, little-endian
+            page = (desc[2] << 8) | desc[1]  # little-endian
         else:
             page = 0
-        out.append((f"/dev/{os.path.basename(sysfs)}", page))
-    out.sort(key=lambda p: 0 if p[1] >= 0xFF00 else 1)  # vendor page preferred
+        if page >= 0xFF00:                               # vendor-defined control interface
+            out.append(f"/dev/{os.path.basename(sysfs)}")
     return out
 
 
@@ -101,7 +103,7 @@ class Device:
     @classmethod
     def _open_nodes(cls, nodes):
         denied = None
-        for path, _ in nodes:
+        for path in nodes:
             try:
                 return cls(path)
             except PermissionError:
@@ -284,30 +286,51 @@ class Device:
 
 # ---- AutoEQ import ----------------------------------------------------
 
+MAX_AE_FILE = 65536    # bytes; profiles are a few KiB
+MAX_AE_FILTERS = 32    # parsed filter lines; the device takes 10
+
 def parse_autoeq(path):
-    """[(type, freq, gain, q)] from an AutoEQ ParametricEQ.txt, plus its preamp."""
-    filters, preamp = [], 0.0
+    """[(type, freq, gain, q)] from an AutoEQ ParametricEQ.txt, plus its
+    preamp. Bounded and total: size, line count and filter count are capped,
+    every parsed value must be finite, and any malformed Filter line rejects
+    the whole profile before the caller touches the device."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise Error(f"cannot read {path}: {e}")
+    if size > MAX_AE_FILE:
+        raise Error(f"{path} is {size} bytes, over the {MAX_AE_FILE} byte limit")
+    filters, preamp = [], None
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.strip()
             if line.startswith("Preamp:"):
                 try:
                     preamp = float(line.split(":", 1)[1].split("dB")[0].strip())
-                except ValueError:
-                    pass
+                except (ValueError, IndexError):
+                    raise Error(f"{path}: malformed Preamp line {lineno}")
+                if not math.isfinite(preamp):
+                    raise Error(f"{path}: Preamp line {lineno} is not finite")
                 continue
             if line.lower().startswith("filter"):
+                if len(filters) >= MAX_AE_FILTERS:
+                    raise Error(f"{path}: more than {MAX_AE_FILTERS} filters")
                 parts = line.split()
                 try:
-                    on = parts[parts.index("ON", 2) - 1] if "ON" in parts[2:] else None
                     kind = next(p for p in parts if p in ("PK", "LSC", "HSC", "LP", "HP", "NO", "BP"))
                     freq = float(parts[parts.index("Hz") - 1])
                     gain = float(parts[parts.index("dB") - 1])
                     qi = next(i for i, p in enumerate(parts) if p == "Q")
                     q = float(parts[qi + 1])
                 except (ValueError, StopIteration, IndexError):
-                    continue
+                    raise Error(f"{path}: malformed Filter line {lineno}")
+                if not (math.isfinite(freq) and math.isfinite(gain) and math.isfinite(q)):
+                    raise Error(f"{path}: Filter line {lineno} has non-finite values")
                 filters.append((kind, freq, gain, q))
+    if preamp is None:
+        raise Error(f"{path}: no Preamp line")
+    if not filters:
+        raise Error(f"{path}: no filters found")
     return filters, preamp
 
 
@@ -316,14 +339,13 @@ AUTOEQ_MAP = {"PK": "peak", "LSC": "lowshelf", "HSC": "highshelf",
 
 
 def apply_autoeq(dev, path):
-    try:
-        filters, preamp = parse_autoeq(path)
-    except OSError as e:
-        raise Error(f"cannot read {path}: {e}")
-    if not filters:
-        raise Error("no filters found in " + path)
+    # Preset check and full parse/validation both happen before the first
+    # device write, so a rejected profile leaves the slot untouched.
     if dev.preset() not in USER_SLOTS:
         raise Error("select a USER slot first (USER1-3); AutoEQ needs an editable slot")
+    filters, preamp = parse_autoeq(path)
+    if not (PREAMP_MIN <= preamp <= PREAMP_MAX):
+        raise Error(f"profile preamp {preamp} dB is outside the device's {PREAMP_MIN} to {PREAMP_MAX} dB range")
     used, skipped = [], []
     for kind, freq, gain, q in filters:
         if len(used) == 10:
@@ -389,7 +411,7 @@ def main():
 
     try:
         if cmd == "status":
-            st = {"connected": True, "hidraw": hidraws()[0][0],
+            st = {"connected": True, "hidraw": hidraws()[0],
                   "preset": dev.preset(), "presetName": USER_SLOTS.get(dev.preset(), "Stock voicing")}
             out(st)
         elif cmd == "bands":

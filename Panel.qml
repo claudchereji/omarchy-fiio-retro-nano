@@ -14,7 +14,8 @@ Panel {
   id: root
   moduleName: "io.github.claudchereji.retro-nano"
   ipcTarget: "io.github.claudchereji.retro-nano"
-  // The service owns the IPC target.
+  // This panel owns the single IpcHandler for the target, so IPC acts on the
+  // live panel instance and view switching cannot be lost to a stale service.
   manageIpc: false
 
   readonly property var rn: bar && bar.shell ? bar.shell.serviceFor("io.github.claudchereji.retro-nano") : null
@@ -22,7 +23,10 @@ Panel {
   readonly property color dim: Qt.darker(root.bar.foreground, 1.4)
 
   readonly property var defaults: rn ? rn.defaults : ({})
-  function value(key) { return root.setting(key, root.defaults[key]) }
+  function value(key) {
+    var d = root.defaults ? root.defaults[key] : undefined
+    return root.setting(key, d !== undefined && d !== null ? d : "")
+  }
 
   function save(key, v) {
     if (rn) rn.save(key, v)
@@ -45,24 +49,24 @@ Panel {
   property int eqBand: 0
   onOpenedChanged: {
     if (rn) { rn.panelOpen = opened; if (opened) rn.refresh() }
-    if (opened) {
-      var wanted = rn ? rn.requestedView : ""
-      if (wanted === "eq") openEditor()
-      else view = wanted === "settings" ? "settings" : "controls"
-    }
-    if (rn) { rn.requestedView = "" }
   }
 
-  // IPC that arrives while the panel is already open must still switch views.
-  Connections {
-    target: root.rn
-    function onRequestedViewChanged() {
-      if (!root.opened || !root.rn || root.rn.requestedView === "") return
-      var wanted = root.rn.requestedView
-      if (wanted === "eq") root.openEditor()
-      else if (wanted === "settings") root.view = "settings"
-      else root.view = "controls"
-      root.rn.requestedView = ""
+  // IPC: this panel answers its target itself, so view switching acts on the
+  // live instance and cannot be lost to a stale service after a plugin reload.
+  IpcHandler {
+    target: "io.github.claudchereji.retro-nano"
+
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function settings(): void { root.open(); root.view = "settings" }
+    function editEq(): void { root.open(); root.openEditor() }
+    function refresh(): void { if (root.rn) root.rn.refresh() }
+    function set(key: string, value: string): void {
+      if (!root.rn || !(key in root.rn.settings)) return
+      var current = root.rn.settings[key]
+      root.save(key, typeof current === "boolean" ? value === "true"
+        : typeof current === "number" ? parseInt(value) : value)
     }
   }
 

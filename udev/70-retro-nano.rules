@@ -1,3 +1,6 @@
 # FiiO SnowSky RETRO NANO: grant the active desktop session access to the
-# device's hidraw nodes so the plugin can send EQ commands without root.
-KERNEL=="hidraw*", ATTRS{idVendor}=="0a12", ATTRS{idProduct}=="4007", TAG+="uaccess"
+# device's EQ control interface only. The device exposes two hidraw nodes;
+# the parametric EQ speaks through the vendor-defined one (USB interface 03,
+# usage page 0xFF00). Scoping by interface number, which is stable across
+# re-enumerations, leaves the consumer-control HID interface untouched.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0a12", ATTRS{idProduct}=="4007", ENV{ID_USB_INTERFACE_NUM}=="03", TAG+="uaccess"

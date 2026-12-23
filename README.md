@@ -23,9 +23,6 @@ No root, no dependencies; the helper is a single Python 3 script that speaks
 the FiiO shared HID command set over the device's vendor hidraw interface
 (report id 7), verified on a unit on firmware 6.7.
 
-![Panel](docs/panel.png)
-![EQ editor](docs/eq-editor.png)
-
 Derived from the FiiO K17 plugin by homelabsealinsideout (MIT); the transport
 and protocol handling are new. See `docs/PROTOCOL.md` for the wire details
 measured on this model.
