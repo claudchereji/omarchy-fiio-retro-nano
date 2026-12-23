@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import Quickshell
+import Quickshell.Io
 import qs.Ui
 import qs.Commons
 
@@ -53,8 +54,15 @@ Panel {
 
   // IPC: this panel answers its target itself, so view switching acts on the
   // live instance and cannot be lost to a stale service after a plugin reload.
+  // The IpcRegistry lets only the leading copy answer when the bar builds
+  // this widget once per monitor.
   IpcHandler {
+    id: ipcHandler
     target: "io.github.claudchereji.retro-nano"
+    enabled: IpcRegistry.leads(ipcHandler, IpcRegistry.revision)
+    onTargetChanged: IpcRegistry.touch()
+    Component.onCompleted: IpcRegistry.register(ipcHandler)
+    Component.onDestruction: IpcRegistry.unregister(ipcHandler)
 
     function open(): void { root.open() }
     function close(): void { root.close() }
