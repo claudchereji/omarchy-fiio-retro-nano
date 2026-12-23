@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.claudchereji.retro-nano",
+  "name": "FiiO Retro Nano",
+  "version": "0.1.0",
+  "author": "claudchereji",
+  "license": "MIT",
+  "description": "Control the FiiO SnowSky RETRO NANO over USB: slot selection (USER1-3), a 10-band parametric EQ editor with graph and AutoEQ import, preamp, and reset. Derived from homelabsealinsideout's FiiO K17 plugin.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "FiiO Retro Nano",
+    "description": "EQ slot and preamp of the RETRO NANO. Click for controls, including the EQ editor.",
+    "category": "Audio",
+    "aliases": [
+      "fiio",
+      "retro",
+      "retro-nano",
+      "snowsky",
+      "dac"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "barPreset": true,
+      "slot1Name": "",
+      "slot2Name": "",
+      "slot3Name": ""
+    },
+    "schema": [
+      {
+        "key": "barPreset",
+        "type": "boolean",
+        "label": "Show the EQ slot in the bar",
+        "defaultValue": true
+      },
+      {
+        "key": "slot1Name",
+        "type": "string",
+        "label": "USER1 display name",
+        "defaultValue": ""
+      },
+      {
+        "key": "slot2Name",
+        "type": "string",
+        "label": "USER2 display name",
+        "defaultValue": ""
+      },
+      {
+        "key": "slot3Name",
+        "type": "string",
+        "label": "USER3 display name",
+        "defaultValue": ""
+      }
+    ]
+  }
+}

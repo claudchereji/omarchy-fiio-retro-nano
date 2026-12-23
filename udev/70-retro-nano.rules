@@ -1,0 +1,3 @@
+# FiiO SnowSky RETRO NANO: grant the active desktop session access to the
+# device's hidraw nodes so the plugin can send EQ commands without root.
+KERNEL=="hidraw*", ATTRS{idVendor}=="0a12", ATTRS{idProduct}=="4007", TAG+="uaccess"
