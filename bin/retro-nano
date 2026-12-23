@@ -286,23 +286,36 @@ class Device:
 
 # ---- AutoEQ import ----------------------------------------------------
 
+import stat as _stat
+
 MAX_AE_FILE = 65536    # bytes; profiles are a few KiB
 MAX_AE_FILTERS = 32    # parsed filter lines; the device takes 10
 
 def parse_autoeq(path):
     """[(type, freq, gain, q)] from an AutoEQ ParametricEQ.txt, plus its
-    preamp. Bounded and total: size, line count and filter count are capped,
+    preamp. Bounded and total: the file must be a regular file and is read
+    with one cap from one descriptor (so a file that grows or is swapped
+    during import stays bounded), line count and filter count are capped,
     every parsed value must be finite, and any malformed Filter line rejects
     the whole profile before the caller touches the device."""
     try:
-        size = os.path.getsize(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError as e:
         raise Error(f"cannot read {path}: {e}")
-    if size > MAX_AE_FILE:
-        raise Error(f"{path} is {size} bytes, over the {MAX_AE_FILE} byte limit")
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise Error(f"{path} is not a regular file")
+        try:
+            data = os.read(fd, MAX_AE_FILE + 1)
+        except OSError as e:
+            raise Error(f"cannot read {path}: {e}")
+    finally:
+        os.close(fd)
+    if len(data) > MAX_AE_FILE:
+        raise Error(f"{path} exceeds the {MAX_AE_FILE} byte limit")
     filters, preamp = [], None
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for lineno, line in enumerate(f, 1):
+    for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
             line = line.strip()
             if line.startswith("Preamp:"):
                 try:
