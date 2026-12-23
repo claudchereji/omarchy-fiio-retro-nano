@@ -66,6 +66,17 @@ retro-nano autoeq FILE          apply an AutoEQ ParametricEQ.txt to the active s
 Writes are confirmed by readback; a command exits 0 only when the device
 reports the new state.
 
+## Removal
+
+```
+omarchy bar remove io.github.claudchereji.retro-nano
+rm -rf ~/.config/omarchy/plugins/io.github.claudchereji.retro-nano
+```
+
+and optionally delete `/etc/udev/rules.d/70-retro-nano.rules`. Removing the
+plugin does not change anything stored on the device: EQ slots keep their
+bands on the RETRO NANO itself.
+
 ## Key bindings (optional)
 
 ```
