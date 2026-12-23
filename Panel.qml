@@ -50,7 +50,20 @@ Panel {
       if (wanted === "eq") openEditor()
       else view = wanted === "settings" ? "settings" : "controls"
     }
-    if (rn) rn.requestedView = ""
+    if (rn) { rn.requestedView = "" }
+  }
+
+  // IPC that arrives while the panel is already open must still switch views.
+  Connections {
+    target: root.rn
+    function onRequestedViewChanged() {
+      if (!root.opened || !root.rn || root.rn.requestedView === "") return
+      var wanted = root.rn.requestedView
+      if (wanted === "eq") root.openEditor()
+      else if (wanted === "settings") root.view = "settings"
+      else root.view = "controls"
+      root.rn.requestedView = ""
+    }
   }
 
   function openEditor() {
