@@ -1,11 +1,30 @@
 # FiiO Retro Nano (Omarchy plugin)
 
 Control a FiiO SnowSky RETRO NANO Bluetooth DAC/amp from the Omarchy bar over
-USB: pick an EQ slot (USER1-3), edit its ten-band parametric EQ on a response
-graph, set the preamp, and import AutoEQ profiles. No root, no dependencies;
-the helper is a single Python 3 script that speaks the FiiO shared HID command
-set over the device's vendor hidraw interface (report id 7), verified on a
-unit on firmware 6.7.
+USB. It shows up as a small equalizer icon in the top bar; click it and you
+get:
+
+- **EQ slots** — the RETRO NANO holds three of your own EQs (USER1-3). Pick
+  which one is active from the dropdown, give the slots names you recognize,
+  and the same EQ follows the dongle to every device and every app, even
+  unplugged.
+- **A ten-band parametric EQ editor** — each band gets a frequency, a gain
+  of ±12 dB, a sharpness (Q), and a shape (peak, low/high shelf, low/high
+  pass, all pass). You drag bars on a response graph or use the sliders, and
+  every change is stored on the RETRO NANO itself and confirmed by reading it
+  back, so what the panel shows is what the device plays.
+- **Preamp** — a global gain for the active slot, so a boost-heavy EQ can
+  keep its headroom.
+- **AutoEQ import** — load a `ParametricEQ.txt` from autoeq.app (measured
+  corrections for thousands of headphones) into the active slot in one click.
+- **Reset** — flatten the active slot with a double-click-to-confirm button.
+
+No root, no dependencies; the helper is a single Python 3 script that speaks
+the FiiO shared HID command set over the device's vendor hidraw interface
+(report id 7), verified on a unit on firmware 6.7.
+
+![Panel](docs/panel.png)
+![EQ editor](docs/eq-editor.png)
 
 Derived from the FiiO K17 plugin by homelabsealinsideout (MIT); the transport
 and protocol handling are new. See `docs/PROTOCOL.md` for the wire details
