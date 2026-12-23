@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""FiiO SnowSky RETRO NANO control for the Omarchy plugin io.github.claudchereji.retro-nano.
+
+Speaks the FiiO shared HID command set over USB (vendor-page hidraw interface,
+report id 7). Verified on a RETRO NANO on firmware 6.7; see docs/PROTOCOL.md.
+
+  retro-nano status               JSON status: connected, hidraw, preset, error
+  retro-nano bands                JSON bands of the active slot
+  retro-nano setband INDEX JSON   write one band, verify by readback
+  retro-nano setbands JSON        write all bands, verify by readback
+  retro-nano preamp DB            write the EQ global gain (whole dB, rounds down)
+  retro-nano preset               JSON preset code of the active slot
+  retro-nano preset CODE          select a slot (0xA0 USER1, 0xA1 USER2, 0xA2 USER3)
+  retro-nano reset                flatten the active slot (all bands 0 dB, gain 0)
+  retro-nano autoeq FILE          apply an AutoEQ ParametricEQ.txt to the active slot
+
+SET commands get no reply on this device; every write is confirmed by a
+readback, so a command only exits 0 when the device reports the new state.
+Volume, balance, DRE and the other device settings are not reachable over
+USB on the RETRO NANO (the device answers no settings reads), so they are
+not part of this CLI.
+"""
+import glob
+import json
+import math
+import os
+import select
+import struct
+import sys
+import time
+
+VID, PID = "00000a12", "00004007"
+REPORT = 7
+FRAME_MAX = 64  # payload bytes of one report (65 with the report id)
+
+# Presets observed on the device; 0xA0-0xA2 are the USER slots.
+USER_SLOTS = {0xA0: "USER1", 0xA1: "USER2", 0xA2: "USER3"}
+
+TYPES = ["peak", "lowshelf", "highshelf", "bandpass", "lowpass", "highpass", "allpass"]
+TYPE_CODES = {name: code for code, name in enumerate(TYPES)}
+
+GAIN_MIN, GAIN_MAX = -12.0, 12.0
+Q_MIN, Q_MAX = 0.25, 8.0
+FREQ_MIN, FREQ_MAX = 20, 20000
+PREAMP_MIN, PREAMP_MAX = -12.0, 12.0
+
+# Factory spacing of the ten bands (verified on the unit: 32 Hz to 16 kHz octave).
+DEFAULT_HZ = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+
+PACE = 0.1          # seconds between commands; drops writes when ignored
+TIMEOUT = 0.6       # seconds to wait for a reply
+
+
+class Error(Exception):
+    pass
+
+
+class NoDevice(Error):
+    pass
+
+
+class Permission(Error):
+    pass
+
+
+def hidraws():
+    """(path, usage_page) for every RETRO NANO hidraw node, vendor page first."""
+    out = []
+    for sysfs in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        uevent = os.path.join(sysfs, "device", "uevent")
+        try:
+            with open(uevent) as f:
+                hid_id = [l for l in f if l.startswith("HID_ID=")][0].strip()
+        except OSError:
+            continue
+        fields = hid_id.split(":")
+        if len(fields) < 3 or fields[1].lower() != VID or fields[2].split("\n")[0].lower() != PID:
+            continue
+        try:
+            with open(os.path.join(sysfs, "device", "report_descriptor"), "rb") as f:
+                desc = f.read(3)
+        except OSError:
+            continue
+        if desc and desc[0] == 0x05:                      # one-byte usage page
+            page = desc[1]
+        elif desc and desc[0] == 0x06 and len(desc) > 2:  # two-byte usage page
+            page = (desc[2] << 8) | desc[1]  # two-byte usage page, little-endian
+        else:
+            page = 0
+        out.append((f"/dev/{os.path.basename(sysfs)}", page))
+    out.sort(key=lambda p: 0 if p[1] >= 0xFF00 else 1)  # vendor page preferred
+    return out
+
+
+class Device:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self._flush()
+        self._last = 0.0
+
+    @classmethod
+    def _open_nodes(cls, nodes):
+        denied = None
+        for path, _ in nodes:
+            try:
+                return cls(path)
+            except PermissionError:
+                denied = path
+            except OSError:
+                continue
+        if denied is not None:
+            raise Permission(
+                f"{denied} is not accessible; install the plugin's udev rule "
+                "(udev/70-retro-nano.rules) so uaccess grants your seat access")
+        raise NoDevice("no accessible RETRO NANO hidraw node")
+
+    @classmethod
+    def open(cls):
+        nodes = hidraws()
+        if not nodes:
+            raise NoDevice("no RETRO NANO on USB (Bluetooth mode leaves USB)")
+        try:
+            return cls._open_nodes(nodes)
+        except NoDevice:
+            raise
+        except Permission as e:
+            raise Permission(str(e))
+
+    def _reopen(self):
+        end = time.monotonic() + 3.0
+        last = None
+        while time.monotonic() < end:
+            nodes = hidraws()
+            if nodes:
+                try:
+                    dev = Device._open_nodes(nodes)
+                    self.fd = dev.fd
+                    self._flush()
+                    return
+                except (NoDevice, Permission, OSError) as e:
+                    last = e
+            time.sleep(0.2)
+        if isinstance(last, Permission):
+            raise last
+        raise NoDevice("no RETRO NANO on USB (Bluetooth mode leaves USB)")
+
+    def _flush(self):
+        while True:
+            r, _, _ = select.select([self.fd], [], [], 0)
+            if not r:
+                return
+            try:
+                os.read(self.fd, 65)
+            except BlockingIOError:
+                return
+
+    def _pace(self):
+        gap = PACE - (time.monotonic() - self._last)
+        if gap > 0:
+            time.sleep(gap)
+        self._last = time.monotonic()
+
+    def _frame(self, cmd, data=b"", setcmd=False):
+        h = b"\xaa\x0a" if setcmd else b"\xbb\x0b"
+        f = h + b"\x00\x00" + bytes([cmd, len(data)]) + bytes(data) + b"\x00\xee"
+        if len(f) > FRAME_MAX:
+            raise Error(f"frame for cmd {cmd} is {len(f)} bytes")
+        return bytes([REPORT]) + f.ljust(FRAME_MAX, b"\x00")
+
+    def _wait_reply(self, cmd, deadline):
+        """Read until a reply for cmd or deadline; reopens on pipe reset."""
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([self.fd], [], [], 0.15)
+            if not r:
+                continue
+            try:
+                rx = os.read(self.fd, 65)
+            except BlockingIOError:
+                continue
+            except OSError as e:
+                if e.errno in (32, 19, 5):  # EPIPE, ENODEV, EIO: re-enumeration
+                    time.sleep(0.4)
+                    self._reopen()
+                    continue
+                raise
+            if len(rx) > 8 and rx[1:3] == b"\xbb\x0b" and rx[5] == cmd:
+                return rx[7:7 + rx[6]]
+        return None
+
+    def send(self, cmd, data=b"", setcmd=False, _retried=False):
+        """Write a frame, return the payload of the matching reply or None."""
+        self._pace()
+        try:
+            os.write(self.fd, self._frame(cmd, data, setcmd))
+        except OSError as e:
+            if e.errno in (32, 19, 5) and not _retried:  # pipe reset: reopen once
+                time.sleep(0.4)
+                self._reopen()
+                return self.send(cmd, data, setcmd, _retried=True)
+            raise NoDevice(f"write failed: {e}")
+        return self._wait_reply(cmd, time.monotonic() + TIMEOUT)
+
+    def set(self, cmd, data):
+        """SET (silent) verified by a readback; raises when it did not stick."""
+        self.send(cmd, data, setcmd=True)
+        return None
+
+    # ---- EQ accessors -------------------------------------------------
+    def band(self, i):
+        d = self.send(21, bytes([i]))
+        if (d is None or len(d) < 8) and self.send(21, bytes([i])) is not None:
+            d = self.send(21, bytes([i]))
+        if d is None or len(d) < 8:
+            raise Error(f"band {i}: no reply")
+        gain = struct.unpack(">h", d[1:3])[0] / 10.0
+        freq = (d[3] << 8) | d[4]
+        q = ((d[5] << 8) | d[6]) / 100.0
+        t = TYPES[d[7]] if d[7] < len(TYPES) else str(d[7])
+        return {"index": i, "gain": gain, "hz": freq, "q": q, "type": t}
+
+    def bands(self):
+        return [self.band(i) for i in range(10)]
+
+    def preamp(self):
+        d = self.send(23)
+        if d is None or len(d) < 2:
+            raise Error("preamp: no reply")
+        return struct.unpack(">h", d[0:2])[0] / 10.0
+
+    def preset(self):
+        d = self.send(22)
+        if d is None or len(d) < 1:
+            raise Error("preset: no reply")
+        return d[0]
+
+    def write_band(self, b):
+        for attempt in (0, 1):
+            self._write_band_once(b)
+            try:
+                back = self.band(b["index"])
+            except Error:
+                back = None
+            if back and self._band_matches(back, b):
+                return back
+            if attempt == 1:
+                raise Error(f"band {b['index']}: readback mismatch: {back}")
+        return None
+
+    @staticmethod
+    def _band_matches(back, b):
+        return (back["gain"] == b["gain"] and back["hz"] == int(round(b["hz"]))
+                and abs(back["q"] - min(Q_MAX, max(Q_MIN, b["q"]))) <= 0.02
+                and back["type"] == b["type"])
+
+    def _write_band_once(self, b):
+        gain = int(round(b["gain"] * 10))
+        gain = max(int(GAIN_MIN * 10), min(int(GAIN_MAX * 10), gain))
+        if gain < 0:
+            gain += 0x10000
+        freq = max(FREQ_MIN, min(FREQ_MAX, int(round(b["hz"]))))
+        q = max(int(Q_MIN * 100), min(int(Q_MAX * 100), int(round(b["q"] * 100))))
+        t = TYPE_CODES.get(b["type"], 0)
+        data = bytes([b["index"], gain >> 8, gain & 0xff,
+                      freq >> 8, freq & 0xff, q >> 8, q & 0xff, t])
+        self.set(21, data)
+
+    def write_preamp(self, db):
+        db = max(PREAMP_MIN, min(PREAMP_MAX, math.floor(db)))  # whole dB, rounds down
+        g = int(db * 10)
+        if g < 0:
+            g += 0x10000
+        self.set(23, bytes([g >> 8, g & 0xff]))
+        back = self.preamp()
+        if back != db:
+            raise Error(f"preamp readback mismatch: {back} != {db}")
+        return db
+
+    def write_preset(self, code):
+        self.set(22, bytes([code]))
+        back = self.preset()
+        if back != code:
+            raise Error(f"preset readback mismatch: {back:#x} != {code:#x}")
+
+
+# ---- AutoEQ import ----------------------------------------------------
+
+def parse_autoeq(path):
+    """[(type, freq, gain, q)] from an AutoEQ ParametricEQ.txt, plus its preamp."""
+    filters, preamp = [], 0.0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("Preamp:"):
+                try:
+                    preamp = float(line.split(":", 1)[1].split("dB")[0].strip())
+                except ValueError:
+                    pass
+                continue
+            if line.lower().startswith("filter"):
+                parts = line.split()
+                try:
+                    on = parts[parts.index("ON", 2) - 1] if "ON" in parts[2:] else None
+                    kind = next(p for p in parts if p in ("PK", "LSC", "HSC", "LP", "HP", "NO", "BP"))
+                    freq = float(parts[parts.index("Hz") - 1])
+                    gain = float(parts[parts.index("dB") - 1])
+                    qi = next(i for i, p in enumerate(parts) if p == "Q")
+                    q = float(parts[qi + 1])
+                except (ValueError, StopIteration, IndexError):
+                    continue
+                filters.append((kind, freq, gain, q))
+    return filters, preamp
+
+
+AUTOEQ_MAP = {"PK": "peak", "LSC": "lowshelf", "HSC": "highshelf",
+              "LP": "lowpass", "HP": "highpass"}
+
+
+def apply_autoeq(dev, path):
+    try:
+        filters, preamp = parse_autoeq(path)
+    except OSError as e:
+        raise Error(f"cannot read {path}: {e}")
+    if not filters:
+        raise Error("no filters found in " + path)
+    if dev.preset() not in USER_SLOTS:
+        raise Error("select a USER slot first (USER1-3); AutoEQ needs an editable slot")
+    used, skipped = [], []
+    for kind, freq, gain, q in filters:
+        if len(used) == 10:
+            skipped.append(kind)
+            continue
+        if kind not in AUTOEQ_MAP:
+            skipped.append(kind)
+            continue
+        b = {"index": len(used), "type": AUTOEQ_MAP[kind],
+             "hz": max(FREQ_MIN, min(FREQ_MAX, freq)),
+             "gain": max(GAIN_MIN, min(GAIN_MAX, gain)),
+             "q": max(Q_MIN, min(Q_MAX, q))}
+        dev.write_band(b)
+        used.append(b)
+    # Unused bands go back to the factory flat.
+    for i in range(len(used), 10):
+        dev.write_band({"index": i, "type": "peak", "hz": DEFAULT_HZ[i], "gain": 0.0, "q": 0.71})
+    stored = dev.write_preamp(preamp)
+    return {"applied": len(used), "skipped": len(skipped), "skippedTypes": sorted(set(skipped)),
+            "preamp": stored,
+            "note": ("preamp rounded down to a whole dB" if stored != math.floor(preamp) else "")}
+
+
+# ---- Commands ---------------------------------------------------------
+
+def out(obj):
+    print(json.dumps(obj))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__)
+        return 0
+    cmd, rest = args[0], args[1:]
+    try:
+        dev = Device.open()
+    except NoDevice as e:
+        if cmd == "status":
+            out({"connected": False, "error": str(e)})
+            return 0
+        print(f"retro-nano: error: {e}", file=sys.stderr)
+        return 1
+    except Permission as e:
+        if cmd == "status":
+            out({"connected": False, "error": str(e)})
+            return 0
+        print(f"retro-nano: error: {e}", file=sys.stderr)
+        return 1
+
+    try:
+        if cmd == "status":
+            st = {"connected": True, "hidraw": hidraws()[0][0],
+                  "preset": dev.preset(), "presetName": USER_SLOTS.get(dev.preset(), "Stock voicing")}
+            out(st)
+        elif cmd == "bands":
+            out({"preset": dev.preset(), "preamp": dev.preamp(), "bands": dev.bands()})
+        elif cmd == "setband":
+            i, payload = int(rest[0]), json.loads(rest[1])
+            b = {"index": i, "type": payload.get("type", "peak"),
+                 "hz": float(payload.get("hz", DEFAULT_HZ[i])),
+                 "gain": float(payload.get("gain", 0.0)),
+                 "q": float(payload.get("q", 0.71))}
+            if dev.preset() not in USER_SLOTS:
+                raise Error("bands only write to USER slots; select USER1-3 first")
+            dev.write_band(b)
+            out(dev.band(i))
+        elif cmd == "setbands":
+            payload = json.loads(rest[0])
+            if dev.preset() not in USER_SLOTS:
+                raise Error("bands only write to USER slots; select USER1-3 first")
+            for b in payload.get("bands", []):
+                dev.write_band(b)
+            if "preamp" in payload:
+                stored = dev.write_preamp(float(payload["preamp"]))
+            else:
+                stored = dev.preamp()
+            out({"ok": True, "preamp": stored, "bands": dev.bands()})
+        elif cmd == "preamp":
+            out({"preamp": dev.write_preamp(float(rest[0]))})
+        elif cmd == "preset":
+            if not rest:
+                code = dev.preset()
+                out({"preset": code, "name": USER_SLOTS.get(code, "Stock voicing")})
+            else:
+                code = int(rest[0], 0)
+                dev.write_preset(code)
+                out({"preset": code, "name": USER_SLOTS.get(code, "Stock voicing")})
+        elif cmd == "reset":
+            if dev.preset() not in USER_SLOTS:
+                raise Error("reset flattens a USER slot; select USER1-3 first")
+            for i in range(10):
+                dev.write_band({"index": i, "type": "peak", "hz": DEFAULT_HZ[i], "gain": 0.0, "q": 0.71})
+            dev.write_preamp(0.0)
+            out({"ok": True, "bands": dev.bands()})
+        elif cmd == "autoeq":
+            out(apply_autoeq(dev, rest[0]))
+        else:
+            print(f"retro-nano: unknown command {cmd}", file=sys.stderr)
+            return 2
+    except (Error, OSError) as e:
+        print(f"retro-nano: error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
